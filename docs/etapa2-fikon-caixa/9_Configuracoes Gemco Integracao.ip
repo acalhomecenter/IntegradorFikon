@@ -1,0 +1,106 @@
+/* globals ConstGemcoIntegracao */
+__includeOnce(-1890269120); /* ConstGemcoIntegracao.ijs */
+
+const newSettingsGrid = require('@nginstack/web-framework/lib/settings/newSettingsGrid');
+const settings = require('@nginstack/engine/lib/settings/GeneralSettings').getInstance();
+const AuthToken = require('@nginstack/engine/lib/security/AuthToken');
+
+this.help = 'Configurações para envio automático de Cancelamentos e Devoluções via Webhook.';
+
+/* NOVO: estabelecimentos do caixa (classe de vínculos), editados na grade "Estabelecimentos do caixa". */
+if (ConstGemcoIntegracao.Classes.ESTABELECIMENTOS_CAIXA) {
+    this.estabelecimentosCaixa = classes.getCachedDataSet(
+        ConstGemcoIntegracao.Classes.ESTABELECIMENTOS_CAIXA /* Vinculos entre estabelecimentos e integrações gemco */
+    );
+}
+
+const NOMES_CONFIGURACOES = {
+    HABILITADA: ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO + '.habilitada',
+    URL_WEBHOOK: ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO + '.urlBase',
+    TOKEN_AUTORIZACAO: ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO + '.token',
+    INTERVALO_EXECUCAO: ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO + '.intervaloExecucaoProcessamentoDistribuido',
+    ENGINE_SERVIDOR: ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO + '.engineServidor',
+    DATA_LIMITE_INICIAL: ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO + '.dataLimiteConsultaInicial',
+    CLASSES_PEDIDO: ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO + '.classesPedido',
+    TIPOS_DOCUMENTO: ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO + '.tiposDocumento',
+    AMBIENTE: ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO + '.ambiente'
+};
+
+const _defineDetailGrid = function (evt) {
+    const gridDetail = evt.field.grid;
+    gridDetail.on('defineFields', function (evt) {
+        let fldDetail = evt.grid.field('value');
+        fldDetail.tableViewWidth = 35;
+    });
+};
+
+
+
+const _beforeDelete = function (evt) {
+    let habilitada = settings.get(NOMES_CONFIGURACOES.HABILITADA);
+    let registros = settings.get(evt.field.name);
+    if (habilitada && registros && evt.grid.selectedRecords.length == evt.data.recordCount) {
+        throw new Error('Não é possível apagar todos os registros enquanto a integração estiver habilitada.');
+    }
+};
+
+this.interaction('main', function () {
+    const grid = newSettingsGrid(ConstGemcoIntegracao.Configuracao.PREFIXO_CONFIGURACAO);
+
+    let fld = grid.field(NOMES_CONFIGURACOES.HABILITADA);
+    // fld.on('beforeChange', function (evt) {
+    //     const urlWebhook = settings.get(NOMES_CONFIGURACOES.URL_WEBHOOK);
+    //     const intervalo = settings.get(NOMES_CONFIGURACOES.INTERVALO_EXECUCAO);
+    //     const server = settings.get(NOMES_CONFIGURACOES.ENGINE_SERVIDOR);
+    //     const dataLimite = settings.get(NOMES_CONFIGURACOES.DATA_LIMITE_INICIAL);
+    //     const classesPedido = settings.get(NOMES_CONFIGURACOES.CLASSES_PEDIDO);
+    //     const tiposDoc = settings.get(NOMES_CONFIGURACOES.TIPOS_DOCUMENTO);
+
+    //     if (evt.newValue && (!urlWebhook || !intervalo || !server || !dataLimite ||
+    //         (!classesPedido || !classesPedido.length) || (!tiposDoc || !tiposDoc.length))) {
+    //         throw new Error('Para habilitar, preencha todos os campos e as grades de Classes e Documentos.');
+    //     }
+    // });
+
+    fld = grid.field(NOMES_CONFIGURACOES.AMBIENTE);
+    fld.options = [
+        [ConstGemcoIntegracao.Ambiente.HOMOLOGACAO, ConstGemcoIntegracao.Ambiente.HOMOLOGACAO],
+        [ConstGemcoIntegracao.Ambiente.PRODUCAO, ConstGemcoIntegracao.Ambiente.PRODUCAO]
+    ];
+
+    fld = grid.field(NOMES_CONFIGURACOES.CLASSES_PEDIDO);
+    fld.on('defineGrid', _defineDetailGrid);
+    fld.grid.on('beforeDelete', _beforeDelete);
+
+    fld = grid.field(NOMES_CONFIGURACOES.TIPOS_DOCUMENTO);
+    fld.on('defineGrid', _defineDetailGrid);
+    fld.grid.on('beforeDelete', _beforeDelete);
+
+    fld = grid.field(NOMES_CONFIGURACOES.TOKEN_AUTORIZACAO);
+    fld.readOnly = true;
+
+    /* NOVO: estabelecimentos do caixa com a data de corte de cada um (mesmo padrão de "Usuários do App"). */
+    if (ConstGemcoIntegracao.Classes.ESTABELECIMENTOS_CAIXA) {
+        fld = grid.field('ESTABELECIMENTOSCAIXA', 'Grid');
+        fld.label = 'Estabelecimentos do caixa';
+        fld.group = 'Caixa';
+        fld.order = 900;
+        fld.classKey = ConstGemcoIntegracao.Classes.ESTABELECIMENTOS_CAIXA; /* Vinculos entre estabelecimentos e integrações gemco */
+        fld.help = 'Estabelecimentos cujos caixas enviam sangria, fundo de troco, sobra e falta para o Gemco, ' +
+            'cada um a partir da sua data de corte.';
+        fld.grid.on('createDataSet', function (evt) {
+            evt.data = evt.process.estabelecimentosCaixa;
+        });
+    }
+
+    grid.button('Gerar Token de Schedulers', function deb(btn) {
+        let fld = btn.parent.field(NOMES_CONFIGURACOES.TOKEN_AUTORIZACAO);
+        const scriptKey = ConstGemcoIntegracao.Scripts.INICIALIZACAO_DOS_SCHEDULERS;
+        const token = new AuthToken(['vfs:ikey?' + scriptKey, 'ufs:engine_modules/@nginstack/engine/scripts/executeControllerAction.js']);
+        token.description = 'Console API';
+        token.expires = new Date(2121, 0, 1);
+        fld.setValue(session.authorizeToken(token));
+    });
+
+    grid.write();
+});

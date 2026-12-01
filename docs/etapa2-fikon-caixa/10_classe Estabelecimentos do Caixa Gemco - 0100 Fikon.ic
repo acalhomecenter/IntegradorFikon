@@ -1,0 +1,41 @@
+/*
+ * Vinculos entre estabelecimentos e integrações gemco (tabela VINCULA), em Vínculos de Estabelecimentos.
+ * Cada registro libera a exportação de sangria, fundo de troco, sobra e falta dos caixas de um
+ * estabelecimento para o Gemco, a partir da data de corte dele. Lido pelo MonitorCaixaGemco e
+ * editado pela grade "Estabelecimentos do caixa" da tela Configurações Gemco Integração.
+ * Os campos herdados de Vínculos de Estabelecimentos ficam ocultos, exceto DATA (data de corte).
+ */
+var DBKey = require('@nginstack/engine/lib/dbkey/DBKey');
+
+this.setFieldsProperties('*', 'visible', false);
+
+var fld;
+var order = 0;
+
+fld = this.field('ESTABELECI', 'integer');
+fld.label = 'Estabelecimento';
+fld.visible = true;
+fld.order = ++order;
+fld.classKey = -1899933495; /* Estabelecimentos */
+fld.lookupType = LookupType.RECORD;
+fld.required = true;
+fld.help = 'Estabelecimento cujos caixas enviam sangria, fundo de troco, sobra e falta para o Gemco.';
+
+fld = this.field('DATA', 'date');
+fld.label = 'Data de corte';
+fld.visible = true;
+fld.order = ++order;
+fld.required = true;
+fld.help = 'Nenhuma operação de caixa deste estabelecimento com emissão anterior a esta data é enviada ' +
+    'ao Gemco. Use o dia em que a tesouraria da loja parar de lançar a sangria à mão no Gemco. ' +
+    'Ao incluir a loja ou antecipar a data, as operações desde a data de corte são enviadas na próxima execução.';
+
+this.on('beforePost', function (evt) {
+    var estabelecimento = evt.data.estabeleci;
+    var registros = classes.getCachedDataSet(evt.data.classe);
+    registros.indexFieldNames = 'ESTABELECI';
+    if (registros.find(estabelecimento) && registros.chave != evt.data.chave) {
+        throw new Error('O estabelecimento ' + DBKey.from(estabelecimento).str('NOME') +
+            ' já está informado nos estabelecimentos do caixa.');
+    }
+});

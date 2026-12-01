@@ -1343,12 +1343,23 @@ namespace IntegradorFikon.Models.Fikon
                 return null;
             }
 
+            // Mesma linha de onde sai a forma (ObterFormaFinanceiro prioriza "Cartão de Crédito"): documento e
+            // bandeira têm de vir dela. Em pagamento misto (ex.: PIX + crédito), a linha do PIX via TEF também
+            // traz documentoCartao/autorizacaoCartao, mas sem bandeira; antes ela era escolhida por vir primeiro
+            // e o pedido ficava travado com "sem bandeira" (pedido FIKON 2161190).
+            JToken financeiroCredito = financeiros.FirstOrDefault(financeiro =>
+                string.Equals(financeiro["formaPagamento"]?.ToString(), "Cartão de Crédito", StringComparison.OrdinalIgnoreCase));
+
+            if (financeiroCredito != null)
+            {
+                return financeiroCredito;
+            }
+
             JToken financeiroCartao = financeiros.FirstOrDefault(financeiro =>
                 TemValorFinanceiro(financeiro["documentoCartao"])
                 || TemValorFinanceiro(financeiro["autorizacaoCartao"])
                 || TemValorFinanceiro(financeiro["bandeira"])
                 || (financeiro["formaPagamento"] != null
-                    && financeiro["formaPagamento"] != null
                     && financeiro["formaPagamento"].ToString().IndexOf("Cart", StringComparison.OrdinalIgnoreCase) >= 0));
 
             return financeiroCartao ?? financeiros.First;
