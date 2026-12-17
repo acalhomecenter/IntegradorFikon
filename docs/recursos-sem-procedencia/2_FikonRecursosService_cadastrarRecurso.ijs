@@ -24,32 +24,42 @@ FikonRecursosService.prototype._lerCodigoProcedencia = function (registro) {
 };
 
 /**
- * Resolve a chave da procedência: primeiro pelo código fiscal (CODTABFISC), depois por chave,
- * código ou nome (pegarChaveRegistro). O índice do cache compartilhado é restaurado.
+ * Resolve a chave da procedência pelo código fiscal (CODTABFISC) e, se não achar, pelo CODIGO.
+ * O estado do cache compartilhado é restaurado. Não usa o pegarChaveRegistro: nesta classe ele depende
+ * de _cacheChaves/_dadaSetsCacheLocal/instanciaClasseBase, que ninguém cria (revisão do Douglas, 10/12/2026).
  * @param {string} codigo Código lido por _lerCodigoProcedencia.
  * @returns {number} Chave da procedência.
  * @throws {Error} Quando a procedência não está cadastrada.
  * @private
  */
 FikonRecursosService.prototype._resolverProcedencia = function (codigo) {
-    var procedencias = classes.getCachedDataSet(-2007677000 /* Códigos de procedência */);
+    var procedencias = classes.getCachedDataSet(-2007677000 /* Códigos de Procedência */);
     var estado = procedencias.backupState();
     var chave = null;
     try {
         procedencias.indexFieldNames = 'CODTABFISC';
         if (procedencias.find(codigo)) {
             chave = procedencias.num('CHAVE');
+        } else {
+            procedencias.indexFieldNames = 'CODIGO';
+            if (procedencias.find(codigo)) {
+                chave = procedencias.num('CHAVE');
+            }
         }
     } finally {
         procedencias.restoreState(estado);
     }
-    return chave || this.pegarChaveRegistro('PROCEDENCI', codigo);
+    if (!chave) {
+        throw new Error("Procedência '" + codigo + "' não cadastrada em Códigos de Procedência " +
+            "(procurada pelo código fiscal e pelo código).");
+    }
+    return chave;
 };
 
 /**
  * Cadastra um novo recurso no sistema, validando os dados de entrada, resolvendo as chaves relacionadas (classe, cor, tamanho, modelo, fabricante) e garantindo a integridade referencial.
  * O método é otimizado para evitar consultas N+1, utilizando caching interno para validação e resolução de chaves, e realizando as operações de forma eficiente.
- * @param {Object} registro - Objeto representando os dados do recurso a ser cadastrado, com as propriedades: codigo (obrigatório), nome (obrigatório), classe (obrigatório, pode ser chave ou nome), cor (opcional), tamanho (opcional), modelo (opcional), fabricante (opcional, pode ser chave ou nome), unidmedida (opcional, deve existir no cache), clfiscal (opcional, deve existir no cache), procedenci (opcional, código fiscal, chave, código ou nome; 'procedencia' também é aceito) e marca (opcional, deve existir no cache).
+ * @param {Object} registro - Objeto representando os dados do recurso a ser cadastrado, com as propriedades: codigo (obrigatório), nome (obrigatório), classe (obrigatório, pode ser chave ou nome), cor (opcional), tamanho (opcional), modelo (opcional), fabricante (opcional, pode ser chave ou nome), unidmedida (opcional, deve existir no cache), clfiscal (opcional, deve existir no cache), procedenci (opcional, código fiscal ou código; 'procedencia' também é aceito) e marca (opcional, deve existir no cache).
  * @return {Object} Retorna um objeto com a propriedade chave, representando a chave do recurso cadastrado.
  * @throws {Error} Lança exceção se os dados obrigatórios não forem informados, se as referências (classe, cor, tamanho, modelo, fabricante, procedência) não forem encontradas ou se houver falha ao cadastrar o recurso.
  */
@@ -175,6 +185,7 @@ FikonRecursosService.prototype.cadastrarRecurso = function (registro) {
 };
 
 /* -----------------------------------------------------------------------------------
+ * PRÓXIMA ENTREGA (fora do escopo de 10/12/2026: só o cadastrarRecurso vai agora).
  * atualizarRecurso: substituir o bloco das linhas 1611-1625 (var procedencia ... fim do if) por:
  *
  *     var codigoProcedencia = this._lerCodigoProcedencia(registro);

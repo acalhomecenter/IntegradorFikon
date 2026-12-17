@@ -32,6 +32,10 @@ namespace IntegradorFikon.Models.Fikon
         private const string STATUS_FATURADO_NO_GEMCO = "FATURADO NO GEMCO";
         private const string STATUS_CANCELADO_NO_GEMCO = "CANCELADO NO GEMCO";
 
+        // formaPagamento da FIKON para cartão (comparado sem acento e sem diferenciar maiúsculas: MesmaForma).
+        private const string FORMA_CARTAO_CREDITO = "Cartão de Crédito";
+        private const string FORMA_CARTAO_DEBITO = "Cartão de Débito";
+
         // Avisos que se repetiriam a cada ciclo (ex.: nota sem chave): registrados uma vez por execução do serviço.
         private static readonly HashSet<string> avisosRegistrados = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly object avisosLock = new object();
@@ -642,9 +646,33 @@ namespace IntegradorFikon.Models.Fikon
             string bandeira = ObterBandeiraFinanceiro(financeiro);
             string forma = ObterFormaFinanceiro(json.SelectToken("dadosVenda.financeiro") as JArray);
 
-            bool ehCartaoCredito = forma.Equals("Cartão de Crédito", StringComparison.OrdinalIgnoreCase);
+            bool ehCartaoCredito = MesmaForma(forma, FORMA_CARTAO_CREDITO);
+            bool ehCartaoDebito = MesmaForma(forma, FORMA_CARTAO_DEBITO);
 
             ConveniadaCash conveniada = null;
+
+            if (ehCartaoDebito)
+            {
+                // Débito: antes ia sem bandeira e a proc caía no convênio 1 (Mastercard crédito, taxa 2,3).
+                // A conveniada de débito sai do de-para FIKON_DEPARA_BANDEIRA (tipo 'D'), o mesmo do cupom.
+                // Sem bandeira ou sem de-para, o pedido é liberado assim mesmo (sem conveniada) e fica o aviso:
+                // não trava o caixa por causa do débito.
+                if (string.IsNullOrWhiteSpace(bandeira))
+                {
+                    AvisarUmaVez("STATUS_PEDIDO_FIKON", pedido.PedidoGemco,
+                        $"Pedido FIKON {pedido.PedidoFikon} pago no débito sem bandeira no retorno da FIKON: liberado sem conveniada.");
+                }
+                else
+                {
+                    conveniada = ConsultarConveniadaDebito(bandeira);
+
+                    if (conveniada == null)
+                    {
+                        AvisarUmaVez("STATUS_PEDIDO_FIKON", pedido.PedidoGemco,
+                            $"Bandeira de débito '{bandeira}' sem de-para em FIKON_DEPARA_BANDEIRA/CASH_CONVENIADAS (pedido FIKON {pedido.PedidoFikon}): liberado sem conveniada.");
+                    }
+                }
+            }
 
             if (ehCartaoCredito)
             {
@@ -820,7 +848,8 @@ namespace IntegradorFikon.Models.Fikon
                         continue;
                     }
 
-                    ExecutarIntegracaoMovSaida(pedido.PedidoGemco, faturamento.NumeroNota, faturamento.Serie, faturamento.ChaveAcesso, faturamento.DataHoraEmissao);
+                    ExecutarIntegracaoMovSaida(pedido.PedidoGemco, faturamento.NumeroNota, faturamento.Serie, faturamento.ChaveAcesso, faturamento.DataHoraEmissao,
+                        faturamento.CoditprodsParaProc());
                 }
                 catch (Exception ex)
                 {
@@ -1099,17 +1128,57 @@ namespace IntegradorFikon.Models.Fikon
                     // Sem série no payload, deduz pela chave / tipo do documento.
                     string serie = ObterSerie(fat["serie"]?.ToString(), TipoDocumento, chaveAcesso);
 
-                    faturamentos.Add(new FaturamentoIntegracaoPedido()
+                    FaturamentoIntegracaoPedido faturamento = new FaturamentoIntegracaoPedido()
                     {
                         NumeroNota = numeroNota,
                         Serie = serie,
                         ChaveAcesso = (chaveAcesso ?? string.Empty).Trim(),
                         DataHoraEmissao = dataHora
-                    });
+                    };
+
+                    // Script 74: guarda o produto na nota (codigo da FIKON = CODITPROD + dígito, ex.: 542982 -> 54298).
+                    long coditprod = CoditprodDoCodigoFikon(produto["codigo"]?.ToString());
+                    if (coditprod > 0)
+                    {
+                        faturamento.Coditprods.Add(coditprod);
+                    }
+
+                    faturamentos.Add(faturamento);
                 }
             }
 
-            return faturamentos;
+            // Script 74: uma entrada por nota (chave), com todos os produtos dela. Antes havia uma entrada por
+            // produto e as repetidas eram puladas na gravação; agora os produtos da mesma nota ficam juntos.
+            List<FaturamentoIntegracaoPedido> porNota = new List<FaturamentoIntegracaoPedido>();
+            Dictionary<string, FaturamentoIntegracaoPedido> indice = new Dictionary<string, FaturamentoIntegracaoPedido>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (FaturamentoIntegracaoPedido faturamento in faturamentos)
+            {
+                FaturamentoIntegracaoPedido existente;
+                if (indice.TryGetValue(faturamento.ChaveAcesso, out existente))
+                {
+                    existente.Coditprods.UnionWith(faturamento.Coditprods);
+                    continue;
+                }
+
+                indice.Add(faturamento.ChaveAcesso, faturamento);
+                porNota.Add(faturamento);
+            }
+
+            return porNota;
+        }
+
+        // Script 74: CODITPROD do Gemco a partir do código do produto na FIKON (CODITPROD + dígito verificador).
+        // Retorna 0 quando o código não é numérico.
+        private static long CoditprodDoCodigoFikon(string codigo)
+        {
+            long numero;
+            if (!long.TryParse((codigo ?? string.Empty).Trim(), out numero) || numero < 10)
+            {
+                return 0;
+            }
+
+            return numero / 10;
         }
 
         // Nota ativa = statusNotaCodigo 2 ("Autorizada/Ativa"). Se a FIKON não mandar o código,
@@ -1203,7 +1272,8 @@ namespace IntegradorFikon.Models.Fikon
             return serieNumerica.Length <= 2 ? "U" + serieNumerica.PadLeft(2, '0') : serieNumerica;
         }
 
-        private void ExecutarIntegracaoMovSaida(long numpedven, long numnota, string serie, string chave, DateTime hrhora)
+        // coditprods (script 74): CODITPROD da nota da FIKON separados por vírgula; null = todos os itens liberados.
+        private void ExecutarIntegracaoMovSaida(long numpedven, long numnota, string serie, string chave, DateTime hrhora, string coditprods)
         {
             using (SqlConnection connection = new SqlConnection(this.ConnectionString))
             {
@@ -1217,6 +1287,8 @@ namespace IntegradorFikon.Models.Fikon
                     command.Parameters.AddWithValue("@serie", string.IsNullOrWhiteSpace(serie) ? string.Empty : serie.Trim());
                     command.Parameters.AddWithValue("@chave", string.IsNullOrWhiteSpace(chave) ? string.Empty : chave.Trim());
                     command.Parameters.AddWithValue("@hrhora", hrhora);
+                    command.Parameters.Add("@coditprods", SqlDbType.VarChar, -1).Value =
+                        string.IsNullOrWhiteSpace(coditprods) ? (object)DBNull.Value : coditprods;
                     command.ExecuteNonQuery();
                 }
             }
@@ -1290,6 +1362,92 @@ namespace IntegradorFikon.Models.Fikon
             return null;
         }
 
+        // Conveniada de débito para a SP_FIKON_ATUALIZA_STATUS_PEDIDO (que procura por NOME + TIPO na CASH_CONVENIADAS).
+        // A FIKON manda a bandeira sem o tipo (ex.: "MASTERCARD", "VISA"), e na CASH_CONVENIADAS o débito tem outro nome
+        // ("MASTERCARD DEBITO", "VISA ELECTRON"). Ordem: nome igual com tipo 'D'; senão o CODCON do de-para
+        // FIKON_DEPARA_BANDEIRA (tipo 'D', o mesmo usado pelo cupom) e o nome da CASH_CONVENIADAS com esse CODCON e tipo 'D'.
+        private ConveniadaCash ConsultarConveniadaDebito(string bandeira)
+        {
+            if (string.IsNullOrWhiteSpace(bandeira))
+            {
+                return null;
+            }
+
+            int? codconDePara = null;
+
+            using (SqlConnection connection = new SqlConnection(this.ConnectionString))
+            {
+                connection.Open();
+
+                using (SqlCommand command = new SqlCommand())
+                {
+                    command.Connection = connection;
+                    command.CommandText = @"
+                        SELECT TOP 1 d.CODCON
+                          FROM dbo.FIKON_DEPARA_BANDEIRA d WITH (NOLOCK)
+                         WHERE d.ATIVO = 1
+                           AND d.TIPO = 'D'
+                           AND LTRIM(RTRIM(d.BANDEIRA_FIKON)) COLLATE Latin1_General_CI_AI = LTRIM(RTRIM(@BANDEIRA)) COLLATE Latin1_General_CI_AI
+                         ORDER BY d.ID";
+                    command.Parameters.AddWithValue("@BANDEIRA", bandeira.Trim());
+
+                    object resultado = command.ExecuteScalar();
+
+                    if (resultado != null && resultado != DBNull.Value)
+                    {
+                        codconDePara = Convert.ToInt32(resultado);
+                    }
+                }
+            }
+
+            using (SqlConnection connection = new SqlConnection(this.ConnectionStringAplicativos))
+            {
+                connection.Open();
+
+                using (SqlCommand command = new SqlCommand())
+                {
+                    command.Connection = connection;
+                    command.CommandText = @"
+                        SELECT TOP 1 [CODCON], [TIPO], [BANDEIRA]
+                          FROM [dbAplicativos].[dbo].[CASH_CONVENIADAS] WITH (NOLOCK)
+                         WHERE [TIPO] = 'D'
+                           AND (LTRIM(RTRIM(ISNULL([BANDEIRA], ''))) COLLATE Latin1_General_CI_AI = LTRIM(RTRIM(@BANDEIRA)) COLLATE Latin1_General_CI_AI
+                                OR (@CODCON IS NOT NULL AND TRY_CAST([CODCON] AS int) = @CODCON))
+                         ORDER BY CASE WHEN LTRIM(RTRIM(ISNULL([BANDEIRA], ''))) COLLATE Latin1_General_CI_AI = LTRIM(RTRIM(@BANDEIRA)) COLLATE Latin1_General_CI_AI THEN 0 ELSE 1 END, [ID]";
+                    command.Parameters.AddWithValue("@BANDEIRA", bandeira.Trim());
+                    command.Parameters.Add("@CODCON", SqlDbType.Int).Value = codconDePara.HasValue ? (object)codconDePara.Value : DBNull.Value;
+
+                    using (SqlDataReader reader = command.ExecuteReader())
+                    {
+                        if (reader.Read())
+                        {
+                            return new ConveniadaCash()
+                            {
+                                Codcon = reader["CODCON"] == DBNull.Value ? 0 : Convert.ToInt32(reader["CODCON"]),
+                                Tipo = reader["TIPO"] == DBNull.Value ? string.Empty : reader["TIPO"].ToString().Trim(),
+                                Bandeira = reader["BANDEIRA"] == DBNull.Value ? string.Empty : reader["BANDEIRA"].ToString().Trim()
+                            };
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        // Compara a formaPagamento da FIKON sem acento e sem diferenciar maiúsculas ("Cartão de Débito" = "CARTAO DE DEBITO").
+        private static bool MesmaForma(string forma, string esperada)
+        {
+            if (string.IsNullOrWhiteSpace(forma) || string.IsNullOrWhiteSpace(esperada))
+            {
+                return false;
+            }
+
+            return CultureInfo.InvariantCulture.CompareInfo.Compare(
+                forma.Trim(), esperada.Trim(),
+                CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace) == 0;
+        }
+
         private void ExecutarAtualizacaoStatusPedidoGemco(long numpedven, int codfil, string documento, string bandeira, string tipo, string serie = null)
         {
             using (SqlConnection connection = new SqlConnection(this.ConnectionString))
@@ -1348,11 +1506,20 @@ namespace IntegradorFikon.Models.Fikon
             // traz documentoCartao/autorizacaoCartao, mas sem bandeira; antes ela era escolhida por vir primeiro
             // e o pedido ficava travado com "sem bandeira" (pedido FIKON 2161190).
             JToken financeiroCredito = financeiros.FirstOrDefault(financeiro =>
-                string.Equals(financeiro["formaPagamento"]?.ToString(), "Cartão de Crédito", StringComparison.OrdinalIgnoreCase));
+                MesmaForma(financeiro["formaPagamento"]?.ToString(), FORMA_CARTAO_CREDITO));
 
             if (financeiroCredito != null)
             {
                 return financeiroCredito;
+            }
+
+            // Sem crédito, a linha do débito (a bandeira do débito vem dela; um PIX via TEF que viesse antes não tem bandeira).
+            JToken financeiroDebito = financeiros.FirstOrDefault(financeiro =>
+                MesmaForma(financeiro["formaPagamento"]?.ToString(), FORMA_CARTAO_DEBITO));
+
+            if (financeiroDebito != null)
+            {
+                return financeiroDebito;
             }
 
             JToken financeiroCartao = financeiros.FirstOrDefault(financeiro =>
@@ -1388,12 +1555,9 @@ namespace IntegradorFikon.Models.Fikon
 
             try
             {
-                // Prioriza Cartão de Crédito
-                var cartao = financeiro.FirstOrDefault(f =>
-                    string.Equals(
-                        f["formaPagamento"]?.ToString(),
-                        "Cartão de Crédito",
-                        StringComparison.OrdinalIgnoreCase));
+                // Prioriza Cartão de Crédito, depois Cartão de Débito (mesma ordem de SelecionarFinanceiroParaAtualizacao)
+                var cartao = financeiro.FirstOrDefault(f => MesmaForma(f["formaPagamento"]?.ToString(), FORMA_CARTAO_CREDITO))
+                    ?? financeiro.FirstOrDefault(f => MesmaForma(f["formaPagamento"]?.ToString(), FORMA_CARTAO_DEBITO));
 
                 if (cartao != null)
                     return cartao["formaPagamento"]?.ToString();
@@ -1546,5 +1710,14 @@ namespace IntegradorFikon.Models.Fikon
         public string Serie { get; set; }
         public string ChaveAcesso { get; set; }
         public DateTime DataHoraEmissao { get; set; }
+
+        // Script 74: CODITPROD (Gemco) dos produtos que estão nesta nota da FIKON. A nota do Gemco leva só esses
+        // itens; vazio = sem a informação, a proc grava todos os liberados (como antes).
+        public SortedSet<long> Coditprods { get; } = new SortedSet<long>();
+
+        public string CoditprodsParaProc()
+        {
+            return Coditprods.Count == 0 ? null : string.Join(",", Coditprods);
+        }
     }
 }
